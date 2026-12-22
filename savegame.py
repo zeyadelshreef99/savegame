@@ -110,6 +110,40 @@ def _ls_files(root: Path, *extra: str) -> list[str]:
     return [p for p in out.split("\0") if p]
 
 
+def _link_target_inside(rel, target):
+    """Relative symlink target staying inside the project (lexical;
+    the target need not exist, so dangling links round-trip)."""
+    if not target or os.path.isabs(target):
+        return False
+    parts = list(Path(rel).parent.parts)
+    for part in Path(target).parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if not parts:
+                return False
+            parts.pop()
+        else:
+            parts.append(part)
+    return True
+
+
+def _empty_dirs(root):
+    """Non-ignored empty directories (git cannot track these)."""
+    found = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d != ".git"
+                       and not (Path(dirpath) / d).is_symlink()]
+        if Path(dirpath) == root or dirnames or filenames:
+            continue
+        rel = Path(dirpath).relative_to(root).as_posix()
+        ignored = subprocess.run(
+            ["git", "-C", str(root), "check-ignore", "-q", "--", rel])
+        if ignored.returncode != 0:
+            found.append(rel)
+    return sorted(found)
+
+
 def enumerate_scope(root: Path, max_bytes: int):
     """Return (in_scope, skipped).
 
@@ -144,11 +178,18 @@ def enumerate_scope(root: Path, max_bytes: int):
         if rel.startswith(".git/") or rel == ".git":
             continue
         path = root / rel
-        if path.is_symlink():
-            skipped.append({"path": rel, "reason": "symlink (not followed)"})
+        if rel != MEMORY_REL and SECRET_NAME_RE.search(Path(rel).name):
+            skipped.append({"path": rel, "reason": "secret-looking filename"})
             continue
-        if not path.exists():
-            continue  # tracked but deleted in worktree: absence is the state
+        if path.is_symlink():
+            target = os.readlink(path)
+            if not _link_target_inside(rel, target):
+                skipped.append({"path": rel, "reason":
+                                "symlink target outside project (never followed)"})
+                continue
+            in_scope.append({"path": rel, "mode": "120000",
+                             "size": len(os.fsencode(target))})
+            continue
         if not path.is_file():
             skipped.append({"path": rel, "reason": "not a regular file"})
             continue
@@ -165,6 +206,11 @@ def enumerate_scope(root: Path, max_bytes: int):
         mode = "100755" if os.access(path, os.X_OK) else "100644"
         in_scope.append({"path": rel, "size": size, "mode": mode})
 
+    known = {e["path"] for e in in_scope}
+    for rel in _empty_dirs(root):
+        if rel not in known:
+            in_scope.append({"path": rel, "mode": "040000", "size": 0})
+    in_scope.sort(key=lambda e: e["path"])
     return in_scope, skipped
 
 
@@ -260,10 +306,16 @@ def do_checkpoint(store: Store, label: str, max_bytes: int,
     in_scope, skipped = enumerate_scope(store.root, max_bytes)
     files = []
     for entry in in_scope:
-        data = (store.root / entry["path"]).read_bytes()
+        path = store.root / entry["path"]
+        if entry["mode"] == "120000":
+            data = os.fsencode(os.readlink(path))
+        elif entry["mode"] == "040000":
+            data = b""
+        else:
+            data = path.read_bytes()
         sha = store.write_blob(data)
         files.append({**entry, "sha": sha, "size": len(data)})
-    tree = store.write_tree(files)
+    tree = store.write_tree([f for f in files if f["mode"] != "040000"])
     now = datetime.now(timezone.utc)
     ident = now.strftime("%Y%m%d-%H%M%S") + "-" + tree[:6]
     # Avoid id collision for two checkpoints in the same second.
@@ -299,7 +351,13 @@ def current_hashes(store: Store, max_bytes: int):
     in_scope, skipped = enumerate_scope(store.root, max_bytes)
     hashes = {}
     for entry in in_scope:
-        data = (store.root / entry["path"]).read_bytes()
+        path = store.root / entry["path"]
+        if entry["mode"] == "120000":
+            data = os.fsencode(os.readlink(path))
+        elif entry["mode"] == "040000":
+            data = b""
+        else:
+            data = path.read_bytes()
         hashes[entry["path"]] = git_blob_sha(data)
     return hashes, skipped
 
@@ -384,41 +442,53 @@ def do_restore(store: Store, ident: str, apply: bool, max_bytes: int):
     print("safety checkpoint %s taken (restore is itself reversible)"
           % safety["id"])
 
+    for f in to_write:
+        if f.get('mode') == '120000' and not _link_target_inside(f['path'], os.fsdecode(blobs[f['path']])):
+            raise SavegameError('refusing symlink outside project: %s' % f['path'])
     done_write, done_delete = [], []
     try:
-        for f in to_write:
-            target = store.root / f["path"]
-            target.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=".savegame-")
-            try:
-                with os.fdopen(fd, "wb") as fh:
-                    fh.write(blobs[f["path"]])
-                os.chmod(tmp, 0o755 if f["mode"] == "100755" else 0o644)
-                os.replace(tmp, target)  # replaces a symlink itself, never follows
-            except BaseException:
-                Path(tmp).unlink(missing_ok=True)
-                raise
-            done_write.append(f["path"])
-        for p in to_delete:
-            target = store.root / p
-            target.unlink()
-            done_delete.append(p)
-            # Prune now-empty dirs, never above root.
-            parent = target.parent
-            while parent != store.root and store.root in parent.parents:
-                try:
-                    parent.rmdir()
-                except OSError:
-                    break
+        for rel in to_delete:
+            dest = store.root / rel
+            if dest.is_dir() and not dest.is_symlink():
+                dest.rmdir()
+            else:
+                dest.unlink()
+            done_delete.append(rel)
+            parent = dest.parent
+            while (parent != store.root and parent.is_dir()
+                   and not parent.is_symlink() and not any(parent.iterdir())):
+                parent.rmdir()
                 parent = parent.parent
-    except BaseException as exc:
+        for f in to_write:
+            dest = store.root / f["path"]
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if f.get("mode") == "040000":
+                if dest.is_symlink() or dest.is_file():
+                    dest.unlink()
+                dest.mkdir(exist_ok=True)
+            elif f.get("mode") == "120000":
+                if dest.is_dir() and not dest.is_symlink():
+                    dest.rmdir()
+                elif dest.is_symlink() or dest.exists():
+                    dest.unlink()
+                dest.symlink_to(os.fsdecode(blobs[f["path"]]))
+            else:
+                if dest.is_dir() and not dest.is_symlink():
+                    dest.rmdir()
+                tmp = dest.with_name(dest.name + ".savegame-tmp")
+                tmp.write_bytes(blobs[f["path"]])
+                if f.get("mode") == "100755":
+                    tmp.chmod(0o755)
+                os.replace(tmp, dest)
+            done_write.append(f["path"])
+        for f in manifest["files"]:
+            if f.get("mode") == "040000":
+                (store.root / f["path"]).mkdir(parents=True, exist_ok=True)
+    except OSError as e:
         raise SavegameError(
-            "restore failed mid-apply (%s). Written: %s. Deleted: %s. "
-            "Your pre-restore state is intact in safety checkpoint %s — "
-            "run `restore %s --apply` to go back."
-            % (exc, done_write or "none", done_delete or "none",
-               safety["id"], safety["id"]))
-
+            "restore failed partway (%s). Written: %s. Deleted: %s. "
+            "Safety checkpoint %s can undo this."
+            % (e, done_write, done_delete, safety["id"]))
     print("restored: %d written, %d deleted (files + memory together)."
           % (len(done_write), len(done_delete)))
     return manifest

@@ -188,6 +188,48 @@ class SavegameTest(unittest.TestCase):
         self.restore(cp["id"], apply=True)
         self.assertTrue(link.is_symlink())  # untouched
 
+    def test_relative_symlinks_round_trip(self):
+        (self.root / "real.txt").write_text( "real")
+        (self.root / "realdir").mkdir()
+        (self.root / "realdir/inner.txt").write_text( "inner")
+        (self.root / "link.txt").symlink_to("real.txt")
+        (self.root / "dangling.txt").symlink_to("missing.txt")
+        (self.root / "dirlink").symlink_to("realdir")
+        cp = self.checkpoint()
+        for name in ("link.txt", "dangling.txt", "dirlink"):
+            (self.root / name).unlink()
+        self.restore(cp["id"], apply=True)
+        self.assertEqual(os.readlink(self.root / "link.txt"), "real.txt")
+        self.assertEqual(os.readlink(self.root / "dangling.txt"), "missing.txt")
+        self.assertEqual(os.readlink(self.root / "dirlink"), "realdir")
+
+    def test_empty_dirs_round_trip_and_ignored_skipped(self):
+        (self.root / "empty").mkdir()
+        (self.root / "nested" / "empty").mkdir(parents=True)
+        (self.root / "ignored-empty").mkdir()
+        (self.root / ".gitignore").write_text( "ignored-empty/" + chr(10))
+        cp = self.checkpoint()
+        (self.root / "empty").rmdir()
+        (self.root / "nested" / "empty").rmdir()
+        (self.root / "ignored-empty").rmdir()
+        self.restore(cp["id"], apply=True)
+        self.assertTrue((self.root / "empty").is_dir())
+        self.assertTrue((self.root / "nested" / "empty").is_dir())
+        self.assertFalse((self.root / "ignored-empty").exists())
+
+    def test_link_and_empty_dir_replaced_by_files_restore(self):
+        (self.root / "real.txt").write_text( "real")
+        (self.root / "link.txt").symlink_to("real.txt")
+        (self.root / "empty").mkdir()
+        cp = self.checkpoint()
+        (self.root / "link.txt").unlink()
+        (self.root / "link.txt").write_text( "now a file")
+        (self.root / "empty").rmdir()
+        (self.root / "empty").write_text( "now a file")
+        self.restore(cp["id"], apply=True)
+        self.assertEqual(os.readlink(self.root / "link.txt"), "real.txt")
+        self.assertTrue((self.root / "empty").is_dir())
+
     def test_executable_bit_round_trip(self):
         script = self.root / "run.sh"
         script.write_text("#!/bin/sh\necho hi\n")

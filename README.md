@@ -25,7 +25,7 @@ python3 savegame.py restore <id> --apply # execute (safety checkpoint first)
 
 - Tracked files + untracked **non-ignored** files (git's own ignore rules).
 - `.lmb/memory.md` always, even if gitignored.
-- Skipped and reported, never silently: ignored files, secret-looking filenames (`.env*`, `*.pem`, `*.key`, `id_rsa*`, `*credentials*`), files over the size cap, symlinks (never followed).
+- Skipped and reported, never silently: ignored files, secret-looking filenames (`.env*`, `*.pem`, `*.key`, `id_rsa*`, `*credentials*`), files over the size cap, and symlinks whose target is absolute or escapes the project (never followed). Relative in-project symlinks (including dangling ones) and non-ignored empty directories are captured and restored.
 - Each checkpoint has a JSON manifest (id, time, label, tree hash, memory hash, file list, skipped list) next to the shadow store.
 
 ## Restore safety rules
@@ -40,13 +40,13 @@ python3 savegame.py restore <id> --apply # execute (safety checkpoint first)
 
 ```bash
 python3 demo.py                          # 30-second story, temp project
-python3 -m unittest discover -s tests -v # 11 tests, temp projects only
+python3 -m unittest discover -s tests -v # 14 tests, temp projects only
 ```
 
 ## Honest limits of this prototype
 
-- Symlinks are skipped (reported), not restored.
-- Only the executable bit is preserved; other permissions/ownership/xattrs are not. Empty directories are not captured.
+- Symlinks with absolute or project-escaping targets are skipped (reported), not restored.
+- Only the executable bit is preserved; other permissions/ownership/xattrs are not.
 - Binary files work (exact bytes via git blobs) but count against the size cap like everything else.
 - Multi-file apply is not truly atomic (no filesystem gives that); pre-flight + safety checkpoint + explicit failure report is the guard.
 - Not tested on Windows. Paths use POSIX separators in manifests.
