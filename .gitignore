@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Local state / snapshots (never commit a shadow store or manifests)
+.savegame/
+*.manifest.json
+
+# Agent memory is personal plaintext by default — opt in explicitly
+# if you really want to version it.
+.lmb/memory.md
+
+# Secrets
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+*.pem
+*.key
+id_rsa*
+*credentials*
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
