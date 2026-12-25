@@ -24,11 +24,13 @@ import re
 import subprocess
 import sys
 import tempfile
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
 MEMORY_REL = ".lmb/memory.md"
 DEFAULT_MAX_FILE_MB = 25
+BRIEF_MAX_CHARS = 12000
 
 # Filenames that are never snapshotted by default (secrets stay out).
 SECRET_NAME_RE = re.compile(
@@ -425,6 +427,186 @@ def do_restore(store: Store, ident: str, apply: bool, max_bytes: int):
 
 
 # --------------------------------------------------------------------------
+# read-only project memory brief
+# --------------------------------------------------------------------------
+
+MEMORY_HEADER_RE = re.compile(r"^## \[([a-z]+:\d{8}-[0-9a-f]{6})\] (.+?)\s*$")
+MEMORY_META_RE = re.compile(r"^- ([a-z][a-z0-9-]*): (.*)$")
+MEMORY_KINDS = ("decision", "fact", "note", "handoff", "rejected")
+
+
+@dataclass
+class MemoryRecord:
+    ident: str
+    title: str
+    kind: str
+    meta: dict[str, str]
+    body: str
+    line: int
+    supersedes: str | None
+    status: str = "active"
+
+
+def _memory_error(line: int, message: str):
+    return SavegameError("malformed memory at line %d: %s" % (line, message))
+
+
+def parse_memory(text: str) -> list[MemoryRecord]:
+    """Read LMB repo-mode blocks; preamble and unknown metadata are data.
+
+    As in the repo-mode prototype, metadata is the contiguous leading
+    list after a record heading. Savegame also recognizes fact records.
+    Fail closed on malformed record headings/links: a partial view could
+    otherwise present an older, superseded decision as current.
+    """
+    lines = text.splitlines()
+    headers = []
+    for index, line in enumerate(lines):
+        if not line.startswith("## ["):
+            continue
+        match = MEMORY_HEADER_RE.fullmatch(line)
+        if not match or not match.group(2).strip():
+            raise _memory_error(index + 1, "expected ## [id] title")
+        headers.append((index, match))
+    records = []
+    seen = set()
+    for n, (index, match) in enumerate(headers):
+        end = headers[n + 1][0] if n + 1 < len(headers) else len(lines)
+        ident, title = match.groups()
+        if ident in seen:
+            raise _memory_error(index + 1, "duplicate record id")
+        seen.add(ident)
+        meta = {}
+        cursor = index + 1
+        while cursor < end and lines[cursor].startswith("- "):
+            field = MEMORY_META_RE.fullmatch(lines[cursor])
+            if not field:
+                # Ordinary bullets (e.g. "Options") can start a body,
+                # but a malformed reserved metadata line is not safe.
+                key = lines[cursor][2:].split(":", 1)[0].split()
+                if key and key[0] in ("kind", "supersedes"):
+                    raise _memory_error(cursor + 1, "invalid metadata")
+                break
+            key, value = field.groups()
+            if key in meta:
+                raise _memory_error(cursor + 1, "duplicate metadata key %s" % key)
+            meta[key] = value.strip()
+            cursor += 1
+        kind = meta.pop("kind", "note")
+        if kind not in MEMORY_KINDS:
+            raise _memory_error(index + 1, "unknown record kind")
+        supersedes = meta.pop("supersedes", None)
+        if supersedes is not None and not supersedes:
+            raise _memory_error(index + 1, "empty supersedes link")
+        # Status is derived from links, never from hand-edited metadata.
+        meta.pop("status", None)
+        records.append(MemoryRecord(
+            ident, title.strip(), kind, meta,
+            "\n".join(lines[cursor:end]).strip(), index + 1, supersedes))
+    return records
+
+
+def memory_status(records: list[MemoryRecord]):
+    by_id = {r.ident: r for r in records}
+    successors = {}
+    for record in records:
+        if record.supersedes is not None:
+            if record.supersedes not in by_id:
+                raise _memory_error(record.line, "supersedes link has no matching record")
+            successors.setdefault(record.supersedes, []).append(record.ident)
+
+    # A record has at most one parent. Detect cycles without recursion;
+    # cycles have no reliable current state.
+    checked = set()
+    for record in records:
+        path = set()
+        current = record
+        while current is not None and current.ident not in checked:
+            if current.ident in path:
+                raise _memory_error(current.line, "cyclic supersedes links")
+            path.add(current.ident)
+            current = by_id.get(current.supersedes)
+        checked.update(path)
+
+    for record in records:
+        if record.ident in successors:
+            record.status = "superseded"
+        elif record.kind == "rejected":
+            record.status = "rejected"
+
+    # A fork is not resolved by append order. Even later records on either
+    # branch remain ambiguous until the memory format can express a merge.
+    pending = [ident for ids in successors.values() if len(ids) > 1 for ident in ids]
+    conflicts = set()
+    while pending:
+        ident = pending.pop()
+        if ident in conflicts:
+            continue
+        conflicts.add(ident)
+        pending.extend(successors.get(ident, ()))
+    for ident in conflicts:
+        by_id[ident].status = "conflict"
+
+
+def render_brief(records: list[MemoryRecord], full: bool) -> str:
+    groups = [
+        ("Conflicts (not current truth)", [r for r in records if r.status == "conflict"]),
+        ("Decisions", [r for r in records if r.status == "active" and r.kind == "decision"]),
+        ("Facts", [r for r in records if r.status == "active" and r.kind == "fact"]),
+        ("Notes", [r for r in records if r.status == "active" and r.kind == "note"]),
+        ("Handoffs", [r for r in records if r.status == "active" and r.kind == "handoff"]),
+        ("Rejected (do not revive)", [r for r in records if r.status == "rejected"]),
+    ]
+    if full:
+        groups.append(("Superseded", [r for r in records if r.status == "superseded"]))
+    chunks = ["# Memory brief"]
+    if not records:
+        chunks.append("No memory records.")
+    for title, entries in groups:
+        if not entries:
+            continue
+        chunks.append("## " + title)
+        for record in entries:
+            lines = ["- [%s] %s (%s)" % (record.status, record.title, record.ident)]
+            if record.supersedes:
+                lines.append("  supersedes: " + record.supersedes)
+            lines += ["  %s: %s" % (key, value) for key, value in record.meta.items()]
+            if record.body:
+                lines.extend("  " + line for line in record.body.splitlines())
+            chunks.append("\n".join(lines))
+    if records and len(chunks) == 1:
+        chunks.append("No active memory records.")
+    text = "\n\n".join(chunks) + "\n"
+    if len(text) > BRIEF_MAX_CHARS:
+        suffix = "\n[truncated]\n"
+        text = text[:BRIEF_MAX_CHARS - len(suffix)] + suffix
+    return text
+
+
+def do_brief(root: Path, full: bool, max_bytes: int):
+    path = root / MEMORY_REL
+    if max_bytes < 0:
+        raise SavegameError("file size cap must be non-negative")
+    if path.parent.is_symlink() or path.is_symlink():
+        raise SavegameError("%s is a symlink — refusing to follow it" % MEMORY_REL)
+    if not path.exists():
+        raise SavegameError("no memory file at %s" % MEMORY_REL)
+    if not path.is_file():
+        raise SavegameError("%s is not a regular file" % MEMORY_REL)
+    try:
+        with path.open("rb") as fh:
+            data = fh.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise SavegameError("%s exceeds the file size cap" % MEMORY_REL)
+        text = data.decode("utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise SavegameError("cannot read %s: %s" % (MEMORY_REL, exc)) from exc
+    records = parse_memory(text)
+    memory_status(records)
+    print(render_brief(records, full), end="")
+
+
+# --------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------
 
@@ -443,6 +625,8 @@ def main(argv=None) -> int:
     p_cp = sub.add_parser("checkpoint", help="snapshot files + memory now")
     p_cp.add_argument("label", nargs="?", default="")
     sub.add_parser("list", help="list checkpoints and drift vs now")
+    p_br = sub.add_parser("brief", help="show current project memory (read-only)")
+    p_br.add_argument("--full", action="store_true", help="also show superseded records")
     p_rs = sub.add_parser("restore", help="preview (default) or apply a restore")
     p_rs.add_argument("id")
     p_rs.add_argument("--apply", action="store_true",
@@ -453,9 +637,12 @@ def main(argv=None) -> int:
     if not root.is_dir():
         print("error: %s is not a directory" % root, file=sys.stderr)
         return 2
-    store = Store(root, args.state_dir)
     max_bytes = int(args.max_file_size_mb * 1024 * 1024)
     try:
+        if args.cmd == "brief":
+            do_brief(root, args.full, max_bytes)
+            return 0
+        store = Store(root, args.state_dir)
         if args.cmd == "checkpoint":
             do_checkpoint(store, args.label, max_bytes)
         elif args.cmd == "list":
