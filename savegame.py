@@ -525,22 +525,34 @@ def memory_status(records: list[MemoryRecord]):
     successors = {}
     for record in records:
         if record.supersedes is not None:
-            if record.supersedes not in by_id:
-                raise _memory_error(record.line, "supersedes link has no matching record")
-            successors.setdefault(record.supersedes, []).append(record.ident)
+            targets = dict.fromkeys(target.strip() for target in record.supersedes.split(","))
+            for target in targets:
+                if not target:
+                    raise _memory_error(record.line, "empty supersedes link")
+                if target not in by_id:
+                    raise _memory_error(record.line, "supersedes link has no matching record")
+                successors.setdefault(target, []).append(record.ident)
 
-    # A record has at most one parent. Detect cycles without recursion;
-    # cycles have no reliable current state.
-    checked = set()
+    # Multiple parents now form a graph rather than a chain. Walk without
+    # recursion to detect cycles, and compute each node's unique terminal
+    # descendant (None means there are several competing terminal records).
+    terminals: dict[str, str | None] = {}
+    visiting = set()
     for record in records:
-        path = set()
-        current = record
-        while current is not None and current.ident not in checked:
-            if current.ident in path:
-                raise _memory_error(current.line, "cyclic supersedes links")
-            path.add(current.ident)
-            current = by_id.get(current.supersedes)
-        checked.update(path)
+        pending = [(record.ident, False)]
+        while pending:
+            ident, expanded = pending.pop()
+            if expanded:
+                ends = {terminals[child] for child in successors.get(ident, ())}
+                terminals[ident] = (ident if not ends else
+                                    next(iter(ends)) if len(ends) == 1 else None)
+                visiting.remove(ident)
+            elif ident not in terminals:
+                if ident in visiting:
+                    raise _memory_error(by_id[ident].line, "cyclic supersedes links")
+                visiting.add(ident)
+                pending.append((ident, True))
+                pending.extend((child, False) for child in successors.get(ident, ()))
 
     for record in records:
         if record.ident in successors:
@@ -548,9 +560,11 @@ def memory_status(records: list[MemoryRecord]):
         elif record.kind == "rejected":
             record.status = "rejected"
 
-    # A fork is not resolved by append order. Even later records on either
-    # branch remain ambiguous until the memory format can express a merge.
-    pending = [ident for ids in successors.values() if len(ids) > 1 for ident in ids]
+    # A fork remains ambiguous if its branches lead to different terminal
+    # records. A merge linking all competing branches leaves one terminal,
+    # so the old branches are now superseded, not conflicting current truth.
+    pending = [ident for parent, ids in successors.items()
+               if len(ids) > 1 and terminals[parent] is None for ident in ids]
     conflicts = set()
     while pending:
         ident = pending.pop()

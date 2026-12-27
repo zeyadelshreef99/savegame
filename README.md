@@ -35,7 +35,9 @@ referenced by a `supersedes:` link is omitted unless `--full` is used
 (or it is part of an unresolved conflict, which is always shown). Status is derived from those links, not the order of records or any
 stored status field. If multiple successors supersede the same record,
 their competing branches (including later descendants) are marked
-conflict, not current truth.
+conflict, not current truth, until they converge on one terminal record.
+A record can supersede multiple IDs separated by commas, allowing one
+decision to resolve all branches of a conflict.
 
 The output is capped at 12,000 Unicode characters, including the
 `[truncated]` marker and final newline. The existing file-size cap also

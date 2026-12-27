@@ -66,6 +66,75 @@ class BriefTest(unittest.TestCase):
             self.assertEqual(result.stdout.count("[conflict]"), 3)
             self.assertNotIn("[active]", result.stdout)
 
+    def test_merge_resolves_conflicting_successors(self):
+        parent = record(OLD, "Old")
+        left = record(NEW, "First branch", supersedes=OLD)
+        right = record(OTHER, "Second branch", supersedes=OLD)
+        merged = record(NEXT, "Merged decision", supersedes=f"{NEW}, {OTHER}")
+        for text in (parent + left + right + merged, merged + right + parent + left):
+            with self.subTest(text=text):
+                result = self.brief(text=text)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("[active] Merged decision", result.stdout)
+                self.assertNotIn("[conflict]", result.stdout)
+                self.assertNotIn("First branch", result.stdout)
+                self.assertNotIn("Second branch", result.stdout)
+                result = self.brief("--full")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.count("[superseded]"), 3)
+                self.assertIn("[superseded] First branch", result.stdout)
+                self.assertIn("[superseded] Second branch", result.stdout)
+                self.assertEqual(self.memory.read_text(encoding="utf-8"), text)
+                self.assertFalse(self.state.exists())
+
+    def test_merge_must_reach_every_branch(self):
+        third = "dec:20261224-eeeeee"
+        partial = "dec:20261225-ffffff"
+        final = "dec:20261226-123abc"
+        text = (record(OLD, "Old")
+                + record(NEW, "First branch", supersedes=OLD)
+                + record(OTHER, "Second branch", supersedes=OLD)
+                + record(NEXT, "Branch update", supersedes=NEW)
+                + record(third, "Third branch", supersedes=OLD)
+                + record(partial, "Partial merge", supersedes=f"{NEXT},{OTHER}"))
+        result = self.brief(text=text)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.count("[conflict]"), 5)
+        self.assertNotIn("[active]", result.stdout)
+        text += record(final, "Final merge", supersedes=f"{partial}, {third}")
+        result = self.brief(text=text)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("[active] Final merge", result.stdout)
+        self.assertNotIn("[conflict]", result.stdout)
+
+    def test_repeated_target_does_not_create_a_fork(self):
+        text = record(OLD, "Old") + record(
+            NEW, "New", supersedes=f"{OLD},  {OLD}")
+        result = self.brief(text=text)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("[active] New", result.stdout)
+        self.assertNotIn("[conflict]", result.stdout)
+
+    def test_invalid_multi_target_links_fail_closed(self):
+        parent = record(OLD, "Old")
+        for text, diagnostic in (
+            (parent + record(NEW, "Missing", supersedes=f"{OLD}, {OTHER}"),
+             "no matching record"),
+            (parent + record(NEW, "Empty", supersedes=f"{OLD},"), "empty supersedes"),
+            (parent + record(NEW, "Empty", supersedes=f",{OLD}"), "empty supersedes"),
+            (parent + record(NEW, "Empty", supersedes=f"{OLD}, ,{OLD}"), "empty supersedes"),
+            (parent + record(NEW, "Self", supersedes=f"{OLD}, {NEW}"), "cyclic supersedes"),
+            (parent + record(NEW, "First", supersedes=f"{OLD}, {OTHER}")
+             + record(OTHER, "Second", supersedes=NEW), "cyclic supersedes"),
+        ):
+            with self.subTest(text=text):
+                result = self.brief(text=text)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("line ", result.stderr)
+                self.assertIn(diagnostic, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertFalse(self.state.exists())
+
     def test_grouped_metadata_and_unicode(self):
         text = ("# Project memory\n\n"
                 + record("fact:20261222-123abc", "事实", "fact")
