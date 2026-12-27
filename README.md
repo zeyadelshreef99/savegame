@@ -23,6 +23,8 @@ python3 savegame.py restore <id> --apply # execute (safety checkpoint first)
 
 `--project-dir DIR` targets another project (default: current folder, resolved to the git top-level). `--max-file-size-mb N` changes the per-file size cap (default 25).
 
+Exit codes: `0` for success (including a preview), `1` for a runtime error, `2` for incorrect usage. If an apply fails partway through, check the reported changes and preview the safety checkpoint before rolling back.
+
 ## Memory brief
 
 `brief` reads `.lmb/memory.md` in the project's Local Memory Bridge
@@ -67,7 +69,7 @@ do not include secrets or private information in public reports.
 
 ```bash
 python3 demo.py                          # 30-second story, temp project
-python3 -m unittest discover -s tests -v # all tests, temp projects only
+python3 -m unittest discover -s tests -v # temp projects only
 ```
 
 ## Honest limits of this prototype
