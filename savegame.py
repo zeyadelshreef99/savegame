@@ -95,6 +95,8 @@ def state_dir_for(root: Path, override: str | None) -> Path:
         base = Path(override).expanduser().resolve()
     elif os.environ.get("SAVEGAME_STATE_DIR"):
         base = Path(os.environ["SAVEGAME_STATE_DIR"]).expanduser().resolve()
+    elif sys.platform == "win32" and os.environ.get("LOCALAPPDATA"):
+        base = Path(os.environ["LOCALAPPDATA"]) / "savegame"
     else:
         xdg = os.environ.get("XDG_STATE_HOME")
         base = (Path(xdg) if xdg else Path.home() / ".local" / "state") / "savegame"
@@ -207,7 +209,8 @@ def enumerate_scope(root: Path, max_bytes: int):
                 "reason": "oversize (%d bytes > %d limit)" % (size, max_bytes),
             })
             continue
-        mode = "100755" if os.access(path, os.X_OK) else "100644"
+        # X_OK on Windows only tests existence, not a POSIX execute bit.
+        mode = "100755" if os.name != "nt" and os.access(path, os.X_OK) else "100644"
         in_scope.append({"path": rel, "size": size, "mode": mode})
 
     known = {e["path"] for e in in_scope}
@@ -271,7 +274,7 @@ class Store:
     def save_manifest(self, manifest: dict):
         path = self.manifests / (manifest["id"] + ".json")
         tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(manifest, indent=2, ensure_ascii=False))
+        tmp.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, path)
 
     def load_manifests(self) -> list[dict]:
@@ -280,7 +283,7 @@ class Store:
         out = []
         for p in sorted(self.manifests.glob("*.json")):
             try:
-                out.append(json.loads(p.read_text()))
+                out.append(json.loads(p.read_text(encoding="utf-8")))
             except (ValueError, OSError) as exc:
                 raise SavegameError(
                     "corrupt manifest %s: %s. No files restored. "
@@ -377,6 +380,16 @@ def diff_against(store: Store, manifest: dict, max_bytes: int):
     """(to_write, to_delete, unchanged, skipped_now) vs current worktree."""
     hashes, skipped_now = current_hashes(store, max_bytes)
     wanted = {f["path"]: f for f in manifest["files"]}
+    if os.name == "nt":
+        # A case-only rename can put the same file on both lists. The
+        # deletion would then remove the file we just restored.
+        names = {}
+        for rel in (*wanted, *hashes):
+            previous = names.setdefault(os.path.normcase(rel), rel)
+            if previous != rel:
+                raise SavegameError(
+                    "paths differ only by case: %r and %r; nothing written. "
+                    "Resolve the spelling before retrying." % (previous, rel))
     to_write = [f for p, f in sorted(wanted.items())
                 if hashes.get(p) != (f.get("mode", "100644"), f["sha"])]
     to_delete = sorted(p for p in hashes if p not in wanted)
@@ -400,7 +413,7 @@ def do_list(store: Store, max_bytes: int):
 def _validate_manifest_paths(manifest: dict):
     for f in manifest["files"]:
         p = Path(f["path"])
-        if p.is_absolute() or ".." in p.parts:
+        if p.anchor or ".." in p.parts:
             raise SavegameError(
                 "unsafe path in manifest: %r; nothing written. "
                 "Choose a different checkpoint from `list`." % f["path"])
@@ -579,4 +592,8 @@ Exit codes: 0 success, 1 runtime error, 2 usage error.""")
 
 
 if __name__ == "__main__":
+    # A Windows pipe can use a narrower encoding than the console. Show
+    # unrepresentable characters as escapes instead of losing the preview.
+    if sys.platform == "win32" and sys.stdout is not None:
+        sys.stdout.reconfigure(errors="backslashreplace")
     raise SystemExit(main())

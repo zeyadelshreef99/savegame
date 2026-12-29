@@ -42,6 +42,17 @@ def git(cwd, *args):
                         "GIT_COMMITTER_EMAIL": "t@t"})
 
 
+class StateDirTest(unittest.TestCase):
+    def test_windows_local_app_data_and_overrides(self):
+        root = Path.cwd()
+        env = {"LOCALAPPDATA": str(root / "Local"), "XDG_STATE_HOME": str(root / "xdg")}
+        with patch.dict(os.environ, env, clear=True), patch.object(sys, "platform", "win32"):
+            self.assertEqual(savegame.state_dir_for(root, None).parent, root / "Local" / "savegame")
+            os.environ["SAVEGAME_STATE_DIR"] = str(root / "env")
+            self.assertEqual(savegame.state_dir_for(root, None).parent, root / "env")
+            self.assertEqual(savegame.state_dir_for(root, str(root / "cli")).parent, root / "cli")
+
+
 class SavegameTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -77,6 +88,65 @@ class SavegameTest(unittest.TestCase):
         return buf.getvalue()
 
     # -- core round trip --------------------------------------------------
+    def test_nested_crlf_and_unicode_round_trip(self):
+        path = self.root / "notes" / "東京.txt"
+        path.parent.mkdir()
+        data = b"first\r\nsecond\r\n"
+        path.write_bytes(data)
+        cp = self.checkpoint()
+        entry = next(f for f in cp["files"] if f["path"] == "notes/東京.txt")
+        self.assertEqual(entry["mode"], "100644")
+        path.write_bytes(b"changed\n")
+        self.assertIn("notes/東京.txt", self.restore(cp["id"]))
+        self.assertEqual(path.read_bytes(), b"changed\n")
+        self.restore(cp["id"], apply=True)
+        self.assertEqual(path.read_bytes(), data)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows paths")
+    def test_redirected_preview_with_non_ascii_name(self):
+        cp = self.checkpoint()
+        path = self.root / "東京.txt"
+        path.write_bytes(b"untracked")
+        result = subprocess.run(
+            [sys.executable, savegame.__file__, "--state-dir", str(self.root.parent / "state"),
+             "restore", cp["id"]],
+            cwd=self.root, capture_output=True,
+            env={**os.environ, "PYTHONIOENCODING": "cp1252"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(b"preview only", result.stdout)
+        self.assertIn(br"\u6771\u4eac.txt", result.stdout)
+        self.assertEqual(path.read_bytes(), b"untracked")
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows paths")
+    def test_restore_requires_project_relative_paths(self):
+        for name in (r"\notes.txt", "D:notes.txt", "D:/notes.txt"):
+            with self.subTest(name=name), self.assertRaises(savegame.SavegameError):
+                savegame._validate_manifest_paths({"files": [{"path": name}]})
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows paths")
+    def test_case_only_rename_cannot_delete_the_restored_file(self):
+        original = self.root / "draft.txt"
+        original.write_bytes(b"before")
+        cp = self.checkpoint()
+        renamed = original.rename(self.root / "Draft.txt")
+        renamed.write_bytes(b"after")
+        for apply in (False, True):
+            with self.assertRaisesRegex(savegame.SavegameError, "case"):
+                self.restore(cp["id"], apply=apply)
+            self.assertEqual(renamed.read_bytes(), b"after")
+        self.assertEqual(len(self.store.load_manifests()), 1)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows file sharing")
+    def test_locked_target_reports_safety_checkpoint(self):
+        cp = self.checkpoint()
+        target = self.root / "app.py"
+        target.write_bytes(b"edited")
+        with target.open("rb"), self.assertRaisesRegex(savegame.SavegameError, "safety checkpoint"):
+            self.restore(cp["id"], apply=True)
+        self.assertEqual(target.read_bytes(), b"edited")
+        self.assertEqual(len(self.store.load_manifests()), 2)
+        self.assertEqual(list(self.root.glob(".savegame-*")), [])
+
     def test_restore_undoes_modify_delete_add_and_memory(self):
         cp = self.checkpoint("before agent")
         # Agent wrecks things:
@@ -190,11 +260,19 @@ class SavegameTest(unittest.TestCase):
         self.restore(cp["id"], apply=True)
         self.assertTrue(link.is_symlink())  # untouched
 
+    def make_test_link(self, target):
+        try:
+            (self.root / "link.txt").symlink_to(target)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                self.skipTest("Windows requires permission to create symlinks")
+            raise
+
     def test_relative_symlinks_round_trip(self):
         (self.root / "real.txt").write_text( "real")
         (self.root / "realdir").mkdir()
         (self.root / "realdir/inner.txt").write_text( "inner")
-        (self.root / "link.txt").symlink_to("real.txt")
+        self.make_test_link("real.txt")
         (self.root / "dangling.txt").symlink_to("missing.txt")
         (self.root / "dirlink").symlink_to("realdir")
         cp = self.checkpoint()
@@ -221,7 +299,7 @@ class SavegameTest(unittest.TestCase):
 
     def test_link_and_empty_dir_replaced_by_files_restore(self):
         (self.root / "real.txt").write_text( "real")
-        (self.root / "link.txt").symlink_to("real.txt")
+        self.make_test_link("real.txt")
         (self.root / "empty").mkdir()
         cp = self.checkpoint()
         (self.root / "link.txt").unlink()
@@ -270,7 +348,7 @@ class SavegameTest(unittest.TestCase):
 
     def test_type_change_with_same_content_is_restored(self):
         (self.root / "empty").mkdir()
-        (self.root / "link.txt").symlink_to("keep.txt")
+        self.make_test_link("keep.txt")
         cp = self.checkpoint()
         (self.root / "empty").rmdir()
         (self.root / "empty").write_bytes(b"")
