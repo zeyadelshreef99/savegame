@@ -6,6 +6,7 @@ No real user repo is ever touched.
 import io
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -259,6 +260,110 @@ class SavegameTest(unittest.TestCase):
         self.restore(cp["id"], apply=True)
         self.assertTrue(link.is_symlink())  # untouched
 
+    def make_test_link(self, target):
+        try:
+            (self.root / "link.txt").symlink_to(target)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                self.skipTest("Windows requires permission to create symlinks")
+            raise
+
+    def test_relative_symlinks_round_trip(self):
+        (self.root / "real.txt").write_text( "real")
+        (self.root / "realdir").mkdir()
+        (self.root / "realdir/inner.txt").write_text( "inner")
+        self.make_test_link("real.txt")
+        (self.root / "dangling.txt").symlink_to("missing.txt")
+        (self.root / "dirlink").symlink_to("realdir")
+        cp = self.checkpoint()
+        for name in ("link.txt", "dangling.txt", "dirlink"):
+            (self.root / name).unlink()
+        self.restore(cp["id"], apply=True)
+        self.assertEqual(os.readlink(self.root / "link.txt"), "real.txt")
+        self.assertEqual(os.readlink(self.root / "dangling.txt"), "missing.txt")
+        self.assertEqual(os.readlink(self.root / "dirlink"), "realdir")
+
+    def test_empty_dirs_round_trip_and_ignored_skipped(self):
+        (self.root / "empty").mkdir()
+        (self.root / "nested" / "empty").mkdir(parents=True)
+        (self.root / "ignored-empty").mkdir()
+        (self.root / ".gitignore").write_text( "ignored-empty/" + chr(10))
+        cp = self.checkpoint()
+        (self.root / "empty").rmdir()
+        (self.root / "nested" / "empty").rmdir()
+        (self.root / "ignored-empty").rmdir()
+        self.restore(cp["id"], apply=True)
+        self.assertTrue((self.root / "empty").is_dir())
+        self.assertTrue((self.root / "nested" / "empty").is_dir())
+        self.assertFalse((self.root / "ignored-empty").exists())
+
+    def test_link_and_empty_dir_replaced_by_files_restore(self):
+        (self.root / "real.txt").write_text( "real")
+        self.make_test_link("real.txt")
+        (self.root / "empty").mkdir()
+        cp = self.checkpoint()
+        (self.root / "link.txt").unlink()
+        (self.root / "link.txt").write_text( "now a file")
+        (self.root / "empty").rmdir()
+        (self.root / "empty").write_text( "now a file")
+        self.restore(cp["id"], apply=True)
+        self.assertEqual(os.readlink(self.root / "link.txt"), "real.txt")
+        self.assertTrue((self.root / "empty").is_dir())
+
+    def test_restore_preserves_preexisting_savegame_tmp_paths(self):
+        tmp_file = self.root / "app.py.savegame-tmp"
+        tmp_file.write_text("do not overwrite\n")
+        outside = self.root.parent / "outside.txt"
+        outside.write_text("outside\n")
+        tmp_link = self.root / "keep.txt.savegame-tmp"
+        try:
+            tmp_link.symlink_to(outside)
+        except OSError:
+            self.skipTest("symlinks unavailable")
+        cp = self.checkpoint()
+        (self.root / "app.py").write_text("broken\n")
+        (self.root / "keep.txt").write_text("broken\n")
+        self.restore(cp["id"], apply=True)
+        self.assertEqual((self.root / "app.py").read_text(), "print('v1')\n")
+        self.assertEqual((self.root / "keep.txt").read_text(), "keep\n")
+        self.assertEqual(tmp_file.read_text(), "do not overwrite\n")
+        self.assertTrue(tmp_link.is_symlink())
+        self.assertEqual(outside.read_text(), "outside\n")
+
+    def test_dirs_holding_only_git_or_dir_symlink_are_not_empty(self):
+        (self.root / "realdir").mkdir()
+        (self.root / "realdir" / "inner.txt").write_text("inner")
+        cp = self.checkpoint()
+        (self.root / "with-git" / ".git").mkdir(parents=True)
+        (self.root / "with-link").mkdir()
+        try:
+            (self.root / "with-link" / "link").symlink_to(self.root.parent)
+        except OSError:
+            self.skipTest("symlinks unavailable")
+        (self.root / "app.py").write_text("broken\n")
+        self.restore(cp["id"], apply=True)
+        self.assertEqual((self.root / "app.py").read_text(), "print('v1')\n")
+        self.assertTrue((self.root / "with-git" / ".git").is_dir())
+        self.assertTrue((self.root / "with-link" / "link").is_symlink())
+
+    def test_type_change_with_same_content_is_restored(self):
+        (self.root / "empty").mkdir()
+        self.make_test_link("keep.txt")
+        cp = self.checkpoint()
+        (self.root / "empty").rmdir()
+        (self.root / "empty").write_bytes(b"")
+        (self.root / "link.txt").unlink()
+        (self.root / "link.txt").write_text("keep.txt")
+        self.restore(cp["id"], apply=True)
+        self.assertTrue((self.root / "empty").is_dir())
+        self.assertFalse((self.root / "empty").is_symlink())
+        self.assertEqual(os.readlink(self.root / "link.txt"), "keep.txt")
+
+    def test_tracked_deleted_file_not_reported_skipped(self):
+        (self.root / "keep.txt").unlink()
+        cp = self.checkpoint()
+        self.assertNotIn("keep.txt", [s["path"] for s in cp["skipped"]])
+
     def test_executable_bit_round_trip(self):
         script = self.root / "run.sh"
         script.write_text("#!/bin/sh\necho hi\n")
@@ -269,6 +374,33 @@ class SavegameTest(unittest.TestCase):
         self.restore(cp["id"], apply=True)
         self.assertTrue(os.access(script, os.X_OK))
         self.assertIn("echo hi", script.read_text())
+
+    @unittest.skipIf(os.name == "nt", "POSIX file modes")
+    def test_regular_file_mode_restored_0644(self):
+        cp = self.checkpoint()
+        keep = self.root / "keep.txt"
+        keep.chmod(0o600)
+        keep.write_text("broken\n")
+        self.restore(cp["id"], apply=True)
+        self.assertEqual(stat.S_IMODE(keep.stat().st_mode), 0o644)
+
+    def test_interrupt_mid_apply_reports_safety_checkpoint(self):
+        cp = self.checkpoint()
+        (self.root / "keep.txt").write_text("broken\n")
+        real_replace = os.replace
+        calls = []
+
+        def interrupt_on_apply(src, dst):
+            calls.append(dst)
+            if len(calls) > 1:  # first call saves the safety manifest
+                raise KeyboardInterrupt
+            return real_replace(src, dst)
+
+        with patch.object(savegame.os, "replace",
+                          side_effect=interrupt_on_apply):
+            with self.assertRaises(savegame.SavegameError) as ctx:
+                self.restore(cp["id"], apply=True)
+        self.assertIn("safety checkpoint", str(ctx.exception))
 
     def test_list_and_prefix_resolution(self):
         cp = self.checkpoint("listed")
