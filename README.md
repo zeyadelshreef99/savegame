@@ -4,7 +4,7 @@ Checkpoint your project's files **and** the agent's memory (`.lmb/memory.md`, Lo
 
 Prototype status: checkpoint/list/restore only. No import/brief yet. Design + competitor research is in the launch issues.
 
-Stdlib-only Python 3.10+. Needs `git` on PATH (object store + ignore rules). Your own `.git` is never touched — snapshots live in a shadow git store under `~/.local/state/savegame/<project-hash>/` (override with `--state-dir` or `SAVEGAME_STATE_DIR`).
+Stdlib-only Python 3.10+. Needs `git` on PATH (object store + ignore rules). Your own `.git` is never touched. Snapshots live in a separate git store per project under `%LOCALAPPDATA%\savegame` on Windows or `$XDG_STATE_HOME/savegame` (default `~/.local/state/savegame`) elsewhere. To select a different base, including the previous Windows location, use `--state-dir` or `SAVEGAME_STATE_DIR`. The flag takes precedence.
 
 ## Use
 
@@ -29,6 +29,7 @@ Exit codes: `0` for success (including a preview), `1` for a runtime error, `2` 
 - `.lmb/memory.md` always, even if gitignored.
 - Skipped and reported, never silently: ignored files, secret-looking filenames (`.env*`, `*.pem`, `*.key`, `id_rsa*`, `*credentials*`), files over the size cap, symlinks (never followed).
 - Each checkpoint has a JSON manifest (id, time, label, tree hash, memory hash, file list, skipped list) next to the shadow store.
+- Manifests use UTF-8 and store project-relative file names with `/` separators. Savegame joins them to the project root using native paths when reading or restoring files.
 
 ## Restore safety rules
 
@@ -45,13 +46,18 @@ python3 demo.py                          # 30-second story, temp project
 python3 -m unittest discover -s tests -v # temp projects only
 ```
 
+### Windows verification
+
+Tested on Windows 11 (build 26300), Python 3.12.9 and Git 2.49.0.windows.1. The demo completed and 21 tests passed. The symlink test was skipped because the account lacked permission to create symlinks. Checks included a locked file and a case-only rename. If two paths differ only by case, use the checkpoint's spelling before retrying the restore.
+
+In temporary Git and non-Git projects, preview, apply and undo preserved CRLF and binary data under a 235-character path containing Unicode. Longer paths depend on the host configuration. This machine could not create the test path beyond 260 characters.
+
 ## Honest limits of this prototype
 
 - Symlinks are skipped (reported), not restored.
-- Only the executable bit is preserved; other permissions/ownership/xattrs are not. Empty directories are not captured.
+- Only the executable bit is preserved on POSIX. Windows records regular files as `100644`. Other permissions, ownership, xattrs and empty directories are not captured.
 - Binary files work (exact bytes via git blobs) but count against the size cap like everything else.
 - Multi-file apply is not truly atomic (no filesystem gives that); pre-flight + safety checkpoint + explicit failure report is the guard.
-- Not tested on Windows. Paths use POSIX separators in manifests.
 - No `--include .env` escrow, no hooks, no MCP, no import/brief yet.
 
 ## Contributing / license
